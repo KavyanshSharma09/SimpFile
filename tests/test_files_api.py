@@ -24,6 +24,34 @@ def client(tmp_path, monkeypatch):
         yield test_client
 
 
+def _mock_description_client(monkeypatch, captured):
+    class FakeInteractions:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(output_text="A concise searchable description.")
+
+    class FakeAsyncClient:
+        interactions = FakeInteractions()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, _exc_type, _exc, _traceback):
+            del _exc_type, _exc, _traceback
+            return False
+
+    class FakeClient:
+        def __init__(self, *, api_key, http_options):
+            assert api_key == "test-key"
+            captured["http_options"] = http_options
+            self.aio = FakeAsyncClient()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(genai, "Client", FakeClient)
+
+
 def test_uploads_preserve_distinct_files_and_download_contents(client):
     first = client.post(
         "/upload",
@@ -43,11 +71,57 @@ def test_uploads_preserve_distinct_files_and_download_contents(client):
     assert first_record["stored_name"] != second_record["stored_name"]
     assert first_record["index_status"] == "failed"
     assert second_record["index_status"] == "failed"
+    assert first_record["ai_description_status"] == "unavailable"
 
     first_download = client.get(f"/files/{first_record['id']}/download")
     second_download = client.get(f"/files/{second_record['id']}/download")
     assert first_download.content == b"first receipt"
     assert second_download.content == b"second receipt"
+
+
+def test_bulk_delete_removes_files_log_and_local_index(client):
+    uploaded = client.post(
+        "/upload",
+        files={
+            "file": (
+                "meeting.txt",
+                b"Asterion quarterly planning notes.",
+                "text/plain",
+            )
+        },
+    ).json()
+    stored_path = store.get_upload_path(store.get_file(uploaded["id"]))
+    assert indexer.search_file_ids("Asterion quarterly") == [uploaded["id"]]
+
+    deleted = client.request(
+        "DELETE",
+        "/files",
+        json={"file_ids": [uploaded["id"]]},
+    )
+
+    assert deleted.status_code == 200
+    assert deleted.json() == {"deleted_ids": [uploaded["id"]]}
+    assert store.get_file(uploaded["id"]) is None
+    assert not stored_path.exists()
+    assert indexer.search_file_ids("Asterion quarterly") == []
+    assert client.get(f"/files/{uploaded['id']}").status_code == 404
+    assert client.get(f"/files/{uploaded['id']}/download").status_code == 404
+
+
+def test_bulk_delete_with_missing_id_does_not_delete_existing_files(client):
+    uploaded = client.post(
+        "/upload",
+        files={"file": ("keep.txt", b"Keep this file.", "text/plain")},
+    ).json()
+
+    deleted = client.request(
+        "DELETE",
+        "/files",
+        json={"file_ids": [uploaded["id"], 9999]},
+    )
+
+    assert deleted.status_code == 404
+    assert client.get(f"/files/{uploaded['id']}/download").content == b"Keep this file."
 
 
 def test_list_filters_and_lookup_returns_hydrated_metadata(client):
@@ -117,7 +191,7 @@ def test_extension_filter_limits_lookup_candidates(client, monkeypatch):
     ).json()
     captured = {}
 
-    async def select_filtered_file(_query, records, candidate_ids, _content_evidence):
+    async def select_filtered_file(_query, records, candidate_ids):
         captured["records"] = records
         captured["candidate_ids"] = candidate_ids
         return LookupResult(
@@ -175,7 +249,7 @@ def test_text_uploads_are_locally_indexed_without_copying_text_to_log(client):
     assert match["reason"] == "Matched text indexed on this device."
 
 
-def test_lookup_supplies_relevant_indexed_text_to_gemini(client, monkeypatch):
+def test_local_text_match_is_used_to_select_a_file(client, monkeypatch):
     source_text = "The Asterion launch review is scheduled for Thursday morning."
     uploaded = client.post(
         "/upload",
@@ -184,11 +258,10 @@ def test_lookup_supplies_relevant_indexed_text_to_gemini(client, monkeypatch):
     record = uploaded.json()
     captured = {}
 
-    async def select_from_content(query, records, candidate_ids, content_evidence):
+    async def select_from_content(query, records, candidate_ids):
         captured["query"] = query
         captured["records"] = records
         captured["candidate_ids"] = candidate_ids
-        captured["content_evidence"] = content_evidence
         return LookupResult(
             matches=[LookupMatch(id=record["id"], reason="Matched indexed file content.")]
         )
@@ -199,7 +272,7 @@ def test_lookup_supplies_relevant_indexed_text_to_gemini(client, monkeypatch):
     assert lookup.status_code == 200
     assert lookup.json()["matches"][0]["file"]["id"] == record["id"]
     assert record["id"] in captured["candidate_ids"]
-    assert any(source_text in item["excerpt"] for item in captured["content_evidence"])
+    assert source_text not in json.dumps(captured["records"])
 
 
 def test_docx_text_is_extracted_and_retrievable_locally(client):
@@ -229,10 +302,27 @@ def test_docx_text_is_extracted_and_retrievable_locally(client):
 
 
 def test_local_search_returns_distinct_files_not_matching_chunks(client):
-    indexer.index_document(1, "needle " * 15_000)
-    indexer.index_document(2, "needle")
+    indexer.index_document(1, "receipt " * 15_000)
+    indexer.index_document(2, "tax receipt")
 
-    assert set(indexer.search_file_ids("needle", limit=2)) == {1, 2}
+    assert indexer.search_file_ids("tax receipt", limit=2) == [2, 1]
+
+
+def test_stemmed_search_snippet_includes_the_matching_text(client):
+    indexer.index_document(
+        1,
+        f"{'unrelated material ' * 50}{'company ' * 20}",
+    )
+
+    snippets = indexer.search_file_snippets("companies")
+
+    assert snippets
+    assert any("company" in excerpt.casefold() for _, excerpt in snippets)
+
+
+def test_query_terms_do_not_expand_specific_document_categories():
+    assert indexer.query_terms("resume") == ["resume"]
+    assert indexer.query_terms("find last week's tax receipt") == ["tax", "receipt"]
 
 
 def test_local_rag_results_survive_a_gemini_failure(client, monkeypatch):
@@ -248,8 +338,8 @@ def test_local_rag_results_survive_a_gemini_failure(client, monkeypatch):
     )
     file_id = uploaded.json()["id"]
 
-    async def unavailable(_query, _records, _candidate_ids, _content_evidence):
-        del _query, _records, _candidate_ids, _content_evidence
+    async def unavailable(_query, _records, _candidate_ids):
+        del _query, _records, _candidate_ids
         raise ai_lookup.LookupServiceError("Gemini request timed out")
 
     monkeypatch.setattr(main, "ai_lookup", unavailable)
@@ -261,7 +351,7 @@ def test_local_rag_results_survive_a_gemini_failure(client, monkeypatch):
 
 
 def test_empty_local_results_survive_a_gemini_failure(client, monkeypatch):
-    async def unavailable(_query, _records, _candidate_ids, _content_evidence):
+    async def unavailable(_query, _records, _candidate_ids):
         raise AssertionError("Gemini should not run without eligible local evidence")
 
     monkeypatch.setattr(main, "ai_lookup", unavailable)
@@ -280,7 +370,7 @@ def test_candidate_set_includes_matching_filename_and_note(client, monkeypatch):
     ).json()
     captured = {}
 
-    async def capture_candidates(_query, _records, candidate_ids, _content_evidence):
+    async def capture_candidates(_query, _records, candidate_ids):
         captured["candidate_ids"] = candidate_ids
         return LookupResult()
 
@@ -291,28 +381,22 @@ def test_candidate_set_includes_matching_filename_and_note(client, monkeypatch):
     assert captured["candidate_ids"] == [uploaded["id"]]
 
 
-def test_candidate_set_includes_matching_saved_image_description(client, monkeypatch):
-    async def describe_image(_path, _extension):
-        return "A red bicycle beside a lake under the evening sky."
-
-    monkeypatch.setattr(main, "describe_image", describe_image)
+def test_candidate_set_includes_matching_saved_image_description(client):
     uploaded = client.post(
         "/upload",
         files={"file": ("IMG_2048.jpg", b"image bytes", "image/jpeg")},
     ).json()
-    monkeypatch.setattr(main, "find_local_candidates", lambda _query, _records: [])
-    monkeypatch.setattr(main, "find_local_evidence", lambda _query, _records: [])
-    captured = {}
+    store.save_image_description(
+        uploaded["id"],
+        "A red bicycle beside a lake under the evening sky.",
+    )
 
-    async def capture_candidates(_query, _records, candidate_ids, _content_evidence):
-        captured["candidate_ids"] = candidate_ids
-        return LookupResult()
-
-    monkeypatch.setattr(main, "ai_lookup", capture_candidates)
     lookup = client.post("/lookup", json={"query": "red bicycle beside lake"})
 
     assert lookup.status_code == 200
-    assert uploaded["id"] in captured["candidate_ids"]
+    assert [match["file"]["id"] for match in lookup.json()["matches"]] == [
+        uploaded["id"]
+    ]
 
 
 def test_photo_intent_adds_only_image_type_candidates(client, monkeypatch):
@@ -326,7 +410,7 @@ def test_photo_intent_adds_only_image_type_candidates(client, monkeypatch):
     ).json()
     captured = {}
 
-    async def capture_candidates(_query, _records, candidate_ids, _content_evidence):
+    async def capture_candidates(_query, _records, candidate_ids):
         captured["candidate_ids"] = candidate_ids
         return LookupResult()
 
@@ -346,8 +430,8 @@ def test_metadata_matches_survive_a_gemini_failure(client, monkeypatch):
     )
     file_id = uploaded.json()["id"]
 
-    async def unavailable(_query, _records, _candidate_ids, _content_evidence):
-        del _query, _records, _candidate_ids, _content_evidence
+    async def unavailable(_query, _records, _candidate_ids):
+        del _query, _records, _candidate_ids
         raise ai_lookup.LookupServiceError("Gemini is temporarily unavailable")
 
     monkeypatch.setattr(main, "ai_lookup", unavailable)
@@ -359,44 +443,30 @@ def test_metadata_matches_survive_a_gemini_failure(client, monkeypatch):
     assert "Gemini unavailable" in lookup.json()["warning"]
 
 
-def test_resume_lookup_finds_cv_filename_when_gemini_is_unavailable(client, monkeypatch):
-    uploaded = client.post(
-        "/upload",
-        files={"file": ("Jane Doe CV.pdf", b"unindexed document", "application/pdf")},
-    )
-    file_id = uploaded.json()["id"]
-
-    async def unavailable(_query, _records, _candidate_ids, _content_evidence):
-        del _query, _records, _candidate_ids, _content_evidence
-        raise ai_lookup.LookupServiceError("Gemini request timed out")
-
-    monkeypatch.setattr(main, "ai_lookup", unavailable)
-    lookup = client.post("/lookup", json={"query": "find my resume"})
-
-    assert lookup.status_code == 200
-    assert [match["file"]["id"] for match in lookup.json()["matches"]] == [file_id]
-
-
-@pytest.mark.parametrize(
-    "output_text",
-    [
-        '{"matches":[]}',
-        "not valid JSON",
-        '{"matches":[{"id":"not-an-id","reason":"invalid"}]}',
-    ],
-)
-def test_resume_lookup_falls_back_when_gemini_output_is_unusable(
-    client, monkeypatch, output_text
+def test_gemini_can_match_a_log_record_without_local_keyword_matches(
+    client, monkeypatch
 ):
     uploaded = client.post(
         "/upload",
-        files={"file": ("Jane Doe CV.pdf", b"unindexed document", "application/pdf")},
+        files={"file": ("quarterly-summary.pdf", b"unindexed document", "application/pdf")},
+        data={"note": "Quarterly payment record"},
     )
+    file_id = uploaded.json()["id"]
     monkeypatch.setattr(ai_lookup, "GEMINI_API_KEY", "test-key")
+    captured = {}
 
     class FakeInteractions:
-        async def create(self, **_kwargs):
-            return SimpleNamespace(output_text=output_text)
+        async def create(self, **kwargs):
+            captured["input"] = kwargs["input"]
+            return SimpleNamespace(
+                output_text=json.dumps(
+                    {
+                        "matches": [
+                            {"id": file_id, "reason": "Matches the payment record."}
+                        ]
+                    }
+                )
+            )
 
     class FakeAsyncClient:
         interactions = FakeInteractions()
@@ -416,179 +486,13 @@ def test_resume_lookup_falls_back_when_gemini_output_is_unusable(
             pass
 
     monkeypatch.setattr(genai, "Client", FakeClient)
-    lookup = client.post("/lookup", json={"query": "find my resume"})
+    lookup = client.post("/lookup", json={"query": "find last week's tax receipt"})
 
     assert lookup.status_code == 200
-    assert [match["file"]["id"] for match in lookup.json()["matches"]] == [uploaded.json()["id"]]
-
-
-def test_resume_lookup_does_not_return_an_unrelated_offer_letter(client, monkeypatch):
-    resume = client.post(
-        "/upload",
-        files={"file": ("Jane Doe CV.pdf", b"resume document", "application/pdf")},
-    ).json()
-    offer_letter = client.post(
-        "/upload",
-        files={"file": ("Offer letter.pdf", b"offer letter", "application/pdf")},
-        data={"note": "Employment terms and compensation"},
-    ).json()
-
-    captured = {}
-
-    async def select_offer_letter(_query, _records, candidate_ids, _content_evidence):
-        captured["candidate_ids"] = candidate_ids
-        return LookupResult(
-            matches=[LookupMatch(id=offer_letter["id"], reason="Incorrectly selected document.")]
-        )
-
-    monkeypatch.setattr(main, "ai_lookup", select_offer_letter)
-    lookup = client.post("/lookup", json={"query": "find my resume"})
-
-    assert lookup.status_code == 200
-    assert [match["file"]["id"] for match in lookup.json()["matches"]] == [resume["id"]]
-    assert resume["id"] in captured["candidate_ids"]
-    assert offer_letter["id"] not in captured["candidate_ids"]
-
-
-def test_resume_lookup_uses_document_evidence_instead_of_offer_letter(client, monkeypatch):
-    document = Document()
-    document.add_paragraph("Curriculum vitae for a software engineer with Python experience.")
-    content = BytesIO()
-    document.save(content)
-    resume = client.post(
-        "/upload",
-        files={
-            "file": (
-                "professional-profile.docx",
-                content.getvalue(),
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            )
-        },
-    ).json()
-    offer_letter = client.post(
-        "/upload",
-        files={"file": ("Offer letter.pdf", b"offer letter", "application/pdf")},
-    ).json()
-
-    async def select_offer_letter(_query, _records, _candidate_ids, _content_evidence):
-        return LookupResult(
-            matches=[LookupMatch(id=offer_letter["id"], reason="Incorrectly selected document.")]
-        )
-
-    monkeypatch.setattr(main, "ai_lookup", select_offer_letter)
-    lookup = client.post("/lookup", json={"query": "find my resume"})
-
-    assert lookup.status_code == 200
-    assert [match["file"]["id"] for match in lookup.json()["matches"]] == [resume["id"]]
-
-
-def test_resume_lookup_ignores_offer_letter_that_says_employment_will_resume(
-    client, monkeypatch
-):
-    resume_content = Document()
-    resume_content.add_paragraph(
-        "Curriculum vitae for a software engineer with Python experience."
-    )
-    resume_bytes = BytesIO()
-    resume_content.save(resume_bytes)
-    resume = client.post(
-        "/upload",
-        files={
-            "file": (
-                "professional-profile.docx",
-                resume_bytes.getvalue(),
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            )
-        },
-    ).json()
-    offer_letter = client.post(
-        "/upload",
-        files={
-            "file": (
-                "Offer letter.txt",
-                b"Your employment will resume on January 5.",
-                "text/plain",
-            )
-        },
-    ).json()
-
-    captured = {}
-
-    async def select_offer_letter(_query, _records, candidate_ids, _content_evidence):
-        captured["candidate_ids"] = candidate_ids
-        return LookupResult(
-            matches=[LookupMatch(id=offer_letter["id"], reason="Incorrect document.")]
-        )
-
-    monkeypatch.setattr(main, "ai_lookup", select_offer_letter)
-    lookup = client.post("/lookup", json={"query": "find my resume"})
-
-    assert lookup.status_code == 200
-    assert [match["file"]["id"] for match in lookup.json()["matches"]] == [resume["id"]]
-    assert offer_letter["id"] not in captured["candidate_ids"]
-
-
-def test_resume_lookup_searches_curriculum_vitae_document_content(client):
-    document = Document()
-    document.add_paragraph("Curriculum vitae for a software engineer with Python experience.")
-    content = BytesIO()
-    document.save(content)
-    uploaded = client.post(
-        "/upload",
-        files={
-            "file": (
-                "professional-profile.docx",
-                content.getvalue(),
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            )
-        },
-    )
-
-    lookup = client.post("/lookup", json={"query": "find my resume"})
-
-    assert uploaded.status_code == 201
-    assert lookup.status_code == 200
-    assert [match["file"]["id"] for match in lookup.json()["matches"]] == [uploaded.json()["id"]]
-
-
-def test_resume_lookup_finds_generic_filename_with_resume_sections(client, monkeypatch):
-    document = Document()
-    document.add_paragraph("Jordan Smith")
-    document.add_paragraph("Experience")
-    document.add_paragraph("Software engineer at Northwind, 2021–2025")
-    document.add_paragraph("Education")
-    document.add_paragraph("B.S. Computer Science")
-    document.add_paragraph("Skills")
-    document.add_paragraph("Python, databases, and distributed systems")
-    content = BytesIO()
-    document.save(content)
-    uploaded = client.post(
-        "/upload",
-        files={
-            "file": (
-                "Jordan-Smith-profile.docx",
-                content.getvalue(),
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            )
-        },
-    ).json()
-    captured = {}
-
-    async def select_candidate(_query, _records, candidate_ids, _content_evidence):
-        captured["candidate_ids"] = candidate_ids
-        return LookupResult(
-            matches=[
-                LookupMatch(id=file_id, reason="Resume sections match the request.")
-                for file_id in candidate_ids
-            ]
-        )
-
-    monkeypatch.setattr(main, "ai_lookup", select_candidate)
-    lookup = client.post("/lookup", json={"query": "find my resume"})
-
-    assert lookup.status_code == 200
-    assert uploaded["id"] in captured["candidate_ids"]
-    assert [match["file"]["id"] for match in lookup.json()["matches"]] == [uploaded["id"]]
+    assert [match["file"]["id"] for match in lookup.json()["matches"]] == [file_id]
+    assert "quarterly-summary.pdf" in captured["input"]
+    assert "Quarterly payment record" in captured["input"]
+    assert "Locally matched file IDs: []" in captured["input"]
 
 
 def test_photo_lookup_does_not_return_an_unrelated_offer_letter(client, monkeypatch):
@@ -602,7 +506,7 @@ def test_photo_lookup_does_not_return_an_unrelated_offer_letter(client, monkeypa
         data={"note": "My employment offer letter"},
     ).json()
 
-    async def select_unrelated_document(_query, _records, _candidate_ids, _content_evidence):
+    async def select_unrelated_document(_query, _records, _candidate_ids):
         return LookupResult(
             matches=[LookupMatch(id=offer_letter["id"], reason="Incorrectly selected document.")]
         )
@@ -627,19 +531,18 @@ def test_local_fallback_ignores_search_filler_for_photo_query(client):
     assert lookup.json()["matches"] == []
 
 
-def test_image_visual_description_is_indexed_for_search(client, monkeypatch):
-    async def describe_image(_path, _extension):
-        return "A red bicycle beside a lake under the evening sky."
-
-    monkeypatch.setattr(main, "describe_image", describe_image)
+def test_saved_ai_description_is_locally_searchable(client):
     uploaded = client.post(
         "/upload",
         files={"file": ("IMG_2048.jpg", b"image bytes", "image/jpeg")},
     )
+    store.save_image_description(
+        uploaded.json()["id"],
+        "A red bicycle beside a lake under the evening sky.",
+    )
 
     assert uploaded.status_code == 201
-    assert uploaded.json()["image_description"] == "A red bicycle beside a lake under the evening sky."
-    assert uploaded.json()["index_status"] == "indexed"
+    assert store.get_file(uploaded.json()["id"]).ai_description
 
     lookup = client.post("/lookup", json={"query": "find my photo of a red bicycle by the lake"})
 
@@ -647,18 +550,72 @@ def test_image_visual_description_is_indexed_for_search(client, monkeypatch):
     assert [match["file"]["id"] for match in lookup.json()["matches"]] == [uploaded.json()["id"]]
 
 
-def test_image_caption_failure_does_not_fail_upload(client, monkeypatch):
-    async def unavailable(_path, _extension):
-        raise ai_lookup.LookupServiceError("temporary image analysis outage")
+def test_upload_stores_and_indexes_a_gemini_description(client, monkeypatch):
+    async def describe(_path):
+        return "Quarterly equipment renewal and purchase invoice."
 
-    monkeypatch.setattr(main, "describe_image", unavailable)
+    monkeypatch.setattr(main, "describe_file", describe)
     uploaded = client.post(
         "/upload",
-        files={"file": ("IMG_2048.jpg", b"image bytes", "image/jpeg")},
+        files={
+            "file": (
+                "meeting.txt",
+                b"Asterion planning session on Friday.",
+                "text/plain",
+            )
+        },
     )
+    record = uploaded.json()
 
     assert uploaded.status_code == 201
-    assert uploaded.json()["image_description"] is None
+    assert record["ai_description"] == "Quarterly equipment renewal and purchase invoice."
+    assert record["ai_description_status"] == "ready"
+    assert record["indexed_chunks"] == 2
+    assert record["ai_description"] in store.LOG_PATH.read_text(encoding="utf-8")
+
+    for query in ("Asterion planning", "equipment renewal"):
+        lookup = client.post("/lookup", json={"query": query})
+        assert lookup.status_code == 200
+        assert lookup.json()["matches"][0]["file"]["id"] == record["id"]
+
+
+def test_describe_file_sends_only_bounded_document_text_to_gemini(
+    monkeypatch, tmp_path
+):
+    captured = {}
+    monkeypatch.setattr(ai_lookup, "GEMINI_API_KEY", "test-key")
+    _mock_description_client(monkeypatch, captured)
+    path = tmp_path / "meeting.txt"
+    path.write_text(
+        "Asterion meeting notes. " + ("routine detail " * 1200) + "TAIL_MARKER",
+        encoding="utf-8",
+    )
+
+    description = asyncio.run(ai_lookup.describe_file(path))
+
+    sent_text = captured["input"].split("Document text:\n", 1)[1]
+    assert description == "A concise searchable description."
+    assert len(sent_text) == ai_lookup._MAX_DESCRIPTION_INPUT_CHARS
+    assert sent_text.startswith("Asterion meeting notes.")
+    assert "TAIL_MARKER" not in captured["input"]
+
+
+def test_describe_file_sends_supported_image_bytes_to_gemini(
+    monkeypatch, tmp_path
+):
+    captured = {}
+    monkeypatch.setattr(ai_lookup, "GEMINI_API_KEY", "test-key")
+    _mock_description_client(monkeypatch, captured)
+    image_bytes = b"small test image"
+    path = tmp_path / "photo.png"
+    path.write_bytes(image_bytes)
+
+    description = asyncio.run(ai_lookup.describe_file(path))
+
+    image_part = next(part for part in captured["input"] if part["type"] == "image")
+    assert description == "A concise searchable description."
+    assert image_part["mime_type"] == "image/png"
+    assert base64.b64decode(image_part["data"]) == image_bytes
 
 
 def test_lookup_returns_a_downloadable_file_selected_from_the_json_log(client, monkeypatch):
@@ -669,7 +626,7 @@ def test_lookup_returns_a_downloadable_file_selected_from_the_json_log(client, m
     )
     record = uploaded.json()
 
-    async def select_logged_file(_query, records, _candidate_ids, _content_evidence):
+    async def select_logged_file(_query, records, _candidate_ids):
         assert records[0]["filename"] == "project-plan.pdf"
         assert records[0]["stored_name"] == record["stored_name"]
         return LookupResult(
@@ -683,57 +640,6 @@ def test_lookup_returns_a_downloadable_file_selected_from_the_json_log(client, m
     assert lookup.json()["matches"][0]["file"]["id"] == record["id"]
     download = client.get(f"/files/{record['id']}/download")
     assert download.content == b"logged file contents"
-
-
-def test_gemini_cannot_select_offer_letter_for_resume_query(client, monkeypatch):
-    resume = client.post(
-        "/upload",
-        files={"file": ("Jane Doe CV.pdf", b"unindexed document", "application/pdf")},
-    ).json()
-    unrelated = client.post(
-        "/upload",
-        files={"file": ("offer-letter.pdf", b"unindexed document", "application/pdf")},
-        data={"note": "Employment terms and compensation"},
-    ).json()
-    monkeypatch.setattr(ai_lookup, "GEMINI_API_KEY", "test-key")
-    captured = {}
-
-    class FakeInteractions:
-        async def create(self, **kwargs):
-            captured["input"] = kwargs["input"]
-            return SimpleNamespace(
-                output_text=json.dumps(
-                    {
-                        "matches": [
-                            {"id": unrelated["id"], "reason": "Incorrect file."}
-                        ]
-                    }
-                )
-            )
-
-    class FakeAsyncClient:
-        interactions = FakeInteractions()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, _exc_type, _exc, _traceback):
-            return False
-
-    class FakeClient:
-        def __init__(self, *, api_key, http_options):
-            del api_key, http_options
-            self.aio = FakeAsyncClient()
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(genai, "Client", FakeClient)
-    lookup = client.post("/lookup", json={"query": "find my resume"})
-
-    assert lookup.status_code == 200
-    assert [match["file"]["id"] for match in lookup.json()["matches"]] == [resume["id"]]
-    assert "offer-letter.pdf" not in captured["input"]
 
 
 def test_empty_log_is_treated_as_an_empty_index(tmp_path, monkeypatch):
@@ -766,8 +672,12 @@ def test_root_and_static_routes_serve_the_desktop_ui(client):
     assert '"/lookup"' in script.text
     assert 'id="date-from"' in page.text
     assert 'id="date-to"' in page.text
+    assert 'id="select-all-files"' in page.text
+    assert 'id="delete-selected"' in page.text
+    assert 'method: "DELETE"' in script.text
     assert "payload.date_from" in script.text
-    assert "image uploads are sent to Gemini" in page.text
+    assert "Gemini creates a search description during upload" in page.text
+    assert "Gemini may receive extracted document text or image data" in page.text
     assert 'id="reset-lookup"' in page.text
     assert 'data-view="find"' not in page.text
     assert 'class="date-filter-heading"' in page.text
@@ -834,78 +744,35 @@ def test_gemini_lookup_uses_a_low_cost_model_and_bounded_context(monkeypatch):
             "test note",
             records,
             [7],
-            [
-                {"id": 7, "excerpt": "document text from the indexed file"},
-                {"id": 100, "excerpt": "unrelated file excerpt"},
-            ],
         )
     )
 
     assert [match.id for match in result.matches] == [7]
     assert captured["request"]["model"] == "gemini-2.5-flash-lite"
     assert captured["request"]["response_format"]["mime_type"] == "application/json"
-    assert "Evidence-backed candidate IDs: [7]" in captured["request"]["input"]
+    assert "Locally matched file IDs: [7]" in captured["request"]["input"]
     assert "JSON file log:" in captured["request"]["input"]
     log_json = captured["request"]["input"].split("JSON file log: ", 1)[1].split(
-        "\nRetrieved content excerpts:", 1
+        "\nLocally matched file IDs:", 1
     )[0]
     compact_records = json.loads(log_json)
-    assert [record["id"] for record in compact_records] == [7]
+    assert len(compact_records) == 50
     assert compact_records[0]["id"] == 7
+    assert 100 in [record["id"] for record in compact_records]
+    assert 51 not in [record["id"] for record in compact_records]
     assert len(compact_records[0]["note"]) <= 500
-    assert compact_records[0]["image_description"] == "A red bicycle beside a lake."
     assert "size_bytes" not in captured["request"]["input"]
     assert "index_status" not in captured["request"]["input"]
     assert "indexed_chunks" not in captured["request"]["input"]
     assert "stored_name" not in captured["request"]["input"]
-    assert '"excerpt": "document text from the indexed file"' in captured["request"]["input"]
-    assert "recent-" not in captured["request"]["input"]
-    assert "unrelated file excerpt" not in captured["request"]["input"]
+    assert '"description": "A red bicycle beside a lake."' in captured["request"]["input"]
+    assert "document text from the indexed file" not in captured["request"]["input"]
+    assert "recent-100.pdf" in captured["request"]["input"]
+    assert "recent-51.pdf" not in captured["request"]["input"]
     assert captured["http_options"].timeout == 30_000
     assert captured["http_options"].retry_options.attempts == 1
     assert ai_lookup._REQUEST_TIMEOUT_SECONDS == 30
     assert ai_lookup._TOTAL_TIMEOUT_SECONDS == 35
-
-
-def test_describe_image_sends_image_bytes_to_gemini(monkeypatch, tmp_path):
-    captured = {}
-    image_bytes = b"local image bytes"
-    image_path = tmp_path / "sample.jpg"
-    image_path.write_bytes(image_bytes)
-    monkeypatch.setattr(ai_lookup, "GEMINI_API_KEY", "test-key")
-
-    class FakeInteractions:
-        async def create(self, **kwargs):
-            captured["request"] = kwargs
-            return SimpleNamespace(output_text="A red bicycle beside a lake.")
-
-    class FakeAsyncClient:
-        interactions = FakeInteractions()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, _exc_type, _exc, _traceback):
-            del _exc_type, _exc, _traceback
-            return False
-
-    class FakeClient:
-        def __init__(self, *, api_key, http_options):
-            assert api_key == "test-key"
-            captured["http_options"] = http_options
-            self.aio = FakeAsyncClient()
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(genai, "Client", FakeClient)
-    description = asyncio.run(ai_lookup.describe_image(image_path, ".jpg"))
-
-    assert description == "A red bicycle beside a lake."
-    image_input = captured["request"]["input"][1]
-    assert image_input["type"] == "image"
-    assert image_input["mime_type"] == "image/jpeg"
-    assert base64.b64decode(image_input["data"]) == image_bytes
 
 
 def test_gemini_lookup_uses_a_lite_model_after_primary_failure(monkeypatch):
@@ -1058,7 +925,7 @@ def test_marksheet_lookup_requires_evidence_and_respects_ai_ranking(client, monk
         files={"file": ("10th anniversary.pdf", b"unindexed", "application/pdf")},
     ).json()
 
-    async def rank_one_candidate(_query, _records, candidate_ids, _content_evidence):
+    async def rank_one_candidate(_query, _records, candidate_ids):
         assert candidate_ids == [marksheets[-1]["id"]]
         assert unrelated["id"] not in candidate_ids
         return LookupResult(
@@ -1073,18 +940,23 @@ def test_marksheet_lookup_requires_evidence_and_respects_ai_ranking(client, monk
     assert [match["file"]["id"] for match in matches] == [marksheets[-1]["id"]]
 
 
-def test_marksheet_without_matching_evidence_skips_ai(client, monkeypatch):
+def test_lookup_checks_the_json_log_without_local_candidates(client, monkeypatch):
     for filename in ("10th.pdf", "12th.pdf"):
         client.post(
             "/upload",
             files={"file": (filename, b"unindexed", "application/pdf")},
         )
+    captured = {}
 
-    async def unexpected_lookup(*_args):
-        raise AssertionError("Gemini must not receive unsupported files")
+    async def inspect_log(_query, records, candidate_ids):
+        captured["filenames"] = [record["filename"] for record in records]
+        captured["candidate_ids"] = candidate_ids
+        return LookupResult()
 
-    monkeypatch.setattr(main, "ai_lookup", unexpected_lookup)
+    monkeypatch.setattr(main, "ai_lookup", inspect_log)
     lookup = client.post("/lookup", json={"query": "marksheet"})
 
     assert lookup.status_code == 200
     assert lookup.json()["matches"] == []
+    assert captured["filenames"] == ["12th.pdf", "10th.pdf"]
+    assert captured["candidate_ids"] == []

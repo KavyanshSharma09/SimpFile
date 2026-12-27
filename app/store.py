@@ -10,13 +10,13 @@ from typing import Any
 from fastapi import UploadFile
 
 from app.config import LOG_PATH, UPLOAD_DIR
-from app.schemas import FileRecord
+from app.schemas import AiDescriptionStatus, FileRecord
 from app.services.extractor import (
     ExtractionError,
     UnsupportedFileType,
     extract_text,
 )
-from app.services.indexer import index_document, remove_document
+from app.services.indexer import append_document, index_document, remove_document
 
 _LOG_LOCK = threading.RLock()
 _CHUNK_SIZE = 1024 * 1024
@@ -125,6 +125,7 @@ def save_and_index_upload(upload_file: UploadFile, note: str | None = None) -> F
                     index_status=index_status,
                     indexed_chunks=indexed_chunks,
                     index_message=index_message,
+                    ai_description_status="pending",
                     **stats,
                 )
                 records.append(record.model_dump())
@@ -138,18 +139,62 @@ def save_and_index_upload(upload_file: UploadFile, note: str | None = None) -> F
         raise
 
 
-def save_image_description(file_id: int, description: str) -> FileRecord:
+def set_ai_description_status(
+    file_id: int,
+    status: AiDescriptionStatus,
+    message: str | None = None,
+) -> FileRecord:
     with _LOG_LOCK:
         records = load_log()
         for record in records:
             if int(record.get("id", 0)) == file_id:
-                record["image_description"] = description
-                record["index_status"] = "indexed"
-                record["index_message"] = "Visual description indexed for search."
-                record["indexed_chunks"] = index_document(file_id, description)
+                record["ai_description_status"] = status
+                record["ai_description_message"] = message
                 save_log(records)
                 return FileRecord.model_validate(record)
     raise ValueError(f"File {file_id} was not found in the upload log")
+
+
+def save_ai_description(file_id: int, description: str) -> FileRecord:
+    normalized_description = description.strip()
+    if not normalized_description:
+        raise ValueError("AI description cannot be empty")
+
+    with _LOG_LOCK:
+        records = load_log()
+        record = next(
+            (item for item in records if int(item.get("id", 0)) == file_id),
+            None,
+        )
+        if record is None:
+            raise ValueError(f"File {file_id} was not found in the upload log")
+
+        record["ai_description"] = normalized_description
+        record["ai_description_status"] = "pending"
+        record["ai_description_message"] = None
+        save_log(records)
+
+        try:
+            added_chunks = append_document(file_id, normalized_description)
+        except Exception as exc:
+            record["ai_description_status"] = "failed"
+            record["ai_description_message"] = (
+                f"Description saved, but local indexing failed: {exc}"
+            )
+            save_log(records)
+            return FileRecord.model_validate(record)
+
+        record["ai_description_status"] = "ready"
+        record["indexed_chunks"] = int(record.get("indexed_chunks", 0)) + added_chunks
+        if record.get("index_status") != "indexed":
+            record["index_status"] = "indexed"
+            record["index_message"] = "Gemini description added to local search."
+        save_log(records)
+        return FileRecord.model_validate(record)
+
+
+def save_image_description(file_id: int, description: str) -> FileRecord:
+    return save_ai_description(file_id, description)
 
 
 def _record_datetime(record: dict[str, Any]) -> datetime:
@@ -211,3 +256,53 @@ def get_upload_path(record: FileRecord) -> Path:
     if path.parent != upload_root:
         raise ValueError("Stored file path is outside the upload directory")
     return path
+
+
+def delete_files(file_ids: list[int]) -> list[int]:
+    requested_ids = list(dict.fromkeys(file_ids))
+    with _LOG_LOCK:
+        records = load_log()
+        records_by_id = {int(record["id"]): record for record in records}
+        missing_ids = [file_id for file_id in requested_ids if file_id not in records_by_id]
+        if missing_ids:
+            raise FileNotFoundError(
+                f"File IDs not found: {', '.join(map(str, missing_ids))}"
+            )
+
+        staged_files: list[tuple[Path, Path]] = []
+        try:
+            for file_id in requested_ids:
+                record = FileRecord.model_validate(records_by_id[file_id])
+                path = get_upload_path(record)
+                try:
+                    path.stat()
+                except FileNotFoundError:
+                    continue
+                staged_path = path.with_name(
+                    f".{path.name}.{uuid.uuid4().hex}.deleting"
+                )
+                os.replace(path, staged_path)
+                staged_files.append((path, staged_path))
+
+            deleted_id_set = set(requested_ids)
+            save_log(
+                [
+                    record
+                    for record in records
+                    if int(record["id"]) not in deleted_id_set
+                ]
+            )
+        except Exception:
+            for original_path, staged_path in reversed(staged_files):
+                if staged_path.exists():
+                    os.replace(staged_path, original_path)
+            raise
+
+        try:
+            for file_id in requested_ids:
+                remove_document(file_id)
+        finally:
+            for _, staged_path in staged_files:
+                staged_path.unlink(missing_ok=True)
+
+    return requested_ids

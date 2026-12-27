@@ -5,6 +5,10 @@ const loadingState = document.querySelector("#loading-state");
 const typeFilter = document.querySelector("#type-filter");
 const sortSelect = document.querySelector("#sort-select");
 const fileCount = document.querySelector("#file-count");
+const selectionBar = document.querySelector("#selection-bar");
+const selectionCount = document.querySelector("#selection-count");
+const selectAllFiles = document.querySelector("#select-all-files");
+const deleteSelectedButton = document.querySelector("#delete-selected");
 const filesHeading = document.querySelector("#files-heading");
 const breadcrumbCurrent = document.querySelector("#breadcrumb-current");
 const appAlert = document.querySelector("#app-alert");
@@ -25,6 +29,7 @@ const dateTo = document.querySelector("#date-to");
 
 let allRecords = [];
 let currentView = "all";
+let selectedFileIds = new Set();
 let selectedUploadFiles = [];
 let lastListRequest = null;
 
@@ -123,6 +128,8 @@ function updateTypeOptions(records) {
 
 function createFileRow(record, reason = "") {
   const row = document.createElement("tr");
+  const selectionCell = document.createElement("td");
+  const selectionCheckbox = document.createElement("input");
   const nameCell = document.createElement("td");
   const fileCell = document.createElement("div");
   const icon = document.createElement("span");
@@ -133,6 +140,14 @@ function createFileRow(record, reason = "") {
   const sizeCell = document.createElement("td");
   const actionCell = document.createElement("td");
   const download = document.createElement("a");
+
+  row.dataset.fileId = record.id;
+  selectionCell.className = "selection-column";
+  selectionCheckbox.className = "file-select";
+  selectionCheckbox.type = "checkbox";
+  selectionCheckbox.dataset.fileId = record.id;
+  selectionCheckbox.setAttribute("aria-label", `Select ${record.filename}`);
+  selectionCell.append(selectionCheckbox);
 
   const extension = (record.ext || "").toLowerCase();
   icon.className = "file-kind";
@@ -154,7 +169,13 @@ function createFileRow(record, reason = "") {
   name.textContent = record.filename;
   name.title = record.filename;
   note.className = "file-note";
-  note.textContent = reason || record.note || record.index_message || extension || "File";
+  note.textContent = reason
+    || record.ai_description
+    || record.note
+    || record.ai_description_message
+    || record.index_message
+    || extension
+    || "File";
   nameBlock.append(name, note);
   fileCell.append(icon, nameBlock);
   nameCell.append(fileCell);
@@ -170,8 +191,26 @@ function createFileRow(record, reason = "") {
   download.title = "Download";
   download.innerHTML = '<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 3.5v9m0 0 3.2-3.2M10 12.5 6.8 9.3M4.5 13.5v2h11v-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   actionCell.append(download);
-  row.append(nameCell, dateCell, sizeCell, actionCell);
+  row.append(selectionCell, nameCell, dateCell, sizeCell, actionCell);
   return row;
+}
+
+function updateSelectionUI() {
+  const checkboxes = [...fileList.querySelectorAll(".file-select")];
+  for (const checkbox of checkboxes) {
+    const isSelected = selectedFileIds.has(Number(checkbox.dataset.fileId));
+    checkbox.checked = isSelected;
+    checkbox.closest("tr").classList.toggle("is-selected", isSelected);
+  }
+
+  const selectedCount = selectedFileIds.size;
+  selectionBar.hidden = selectedCount === 0;
+  selectionCount.textContent = `${selectedCount} selected`;
+  deleteSelectedButton.textContent = `Delete selected (${selectedCount})`;
+
+  const selectedVisible = checkboxes.filter((checkbox) => checkbox.checked).length;
+  selectAllFiles.checked = checkboxes.length > 0 && selectedVisible === checkboxes.length;
+  selectAllFiles.indeterminate = selectedVisible > 0 && selectedVisible < checkboxes.length;
 }
 
 function renderRecords(records, options = {}) {
@@ -179,6 +218,10 @@ function renderRecords(records, options = {}) {
     emptyTitle = "Your library is ready",
     emptyMessage = "Add a file to start building your local library.",
   } = options;
+  selectedFileIds.clear();
+  selectAllFiles.checked = false;
+  selectAllFiles.indeterminate = false;
+  selectionBar.hidden = true;
   fileList.replaceChildren();
   fileCount.textContent = `${records.length} ${records.length === 1 ? "file" : "files"}`;
   for (const item of records) {
@@ -217,6 +260,41 @@ function getSortedRecords() {
     return order === "desc" ? -comparison : comparison;
   });
   return filtered;
+}
+
+async function deleteSelectedFiles() {
+  const fileIds = [...selectedFileIds];
+  if (fileIds.length === 0) {
+    return;
+  }
+  const fileLabel = fileIds.length === 1 ? "file" : "files";
+  if (!window.confirm(`Permanently delete ${fileIds.length} ${fileLabel}? This cannot be undone.`)) {
+    return;
+  }
+
+  deleteSelectedButton.disabled = true;
+  clearAlert();
+  try {
+    const result = await requestJson("/files", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_ids: fileIds }),
+    });
+    selectedFileIds.clear();
+    currentView = "all";
+    setActiveNav("all");
+    resetLookupButton.hidden = true;
+    setMemoryFeedback(
+      `Permanently deleted ${result.deleted_ids.length} ${fileLabel}.`,
+      "success",
+    );
+    await loadFiles();
+  } catch (error) {
+    showAlert(`Could not delete the selected files. ${error.message}`);
+  } finally {
+    deleteSelectedButton.disabled = false;
+    updateSelectionUI();
+  }
 }
 
 function renderListView() {
@@ -303,6 +381,7 @@ async function uploadSelectedFiles() {
   let uploadedCount = 0;
   const failures = [];
   const failedFiles = [];
+  const descriptionNotices = [];
   const note = document.querySelector("#upload-note").value.trim();
 
   for (const file of selectedUploadFiles) {
@@ -312,8 +391,13 @@ async function uploadSelectedFiles() {
       formData.append("note", note);
     }
     try {
-      await requestJson("/upload", { method: "POST", body: formData });
+      const record = await requestJson("/upload", { method: "POST", body: formData });
       uploadedCount += 1;
+      if (record.ai_description_status !== "ready") {
+        descriptionNotices.push(
+          `${file.name}: ${record.ai_description_message || "No AI description was created."}`,
+        );
+      }
     } catch (error) {
       failures.push(`${file.name}: ${error.message}`);
       failedFiles.push(file);
@@ -335,8 +419,11 @@ async function uploadSelectedFiles() {
   filePicker.value = "";
   document.querySelector("#upload-note").value = "";
   setMemoryFeedback(
-    `${uploadedCount} ${uploadedCount === 1 ? "file" : "files"} added to your library.`,
-    "success",
+    [
+      `${uploadedCount} ${uploadedCount === 1 ? "file" : "files"} added to your library.`,
+      ...descriptionNotices,
+    ].join(" "),
+    descriptionNotices.length ? "error" : "success",
   );
 }
 
@@ -411,7 +498,7 @@ resetLookupButton.addEventListener("click", () => {
   resetLookupButton.hidden = true;
   setActiveNav("all");
   setMemoryFeedback(
-    "Search local text, names, notes, and saved image descriptions. When Gemini is configured, image uploads are sent to Gemini for descriptions; lookups also send metadata and relevant text excerpts.",
+    "Search file names, notes, local document text, and Gemini descriptions.",
   );
   renderListView();
   loadFiles();
@@ -446,6 +533,31 @@ document.querySelector("#clear-date-filter").addEventListener("click", () => {
 
 document.querySelector("#refresh-button").addEventListener("click", loadFiles);
 document.querySelector("#retry-button").addEventListener("click", loadFiles);
+fileList.addEventListener("change", (event) => {
+  const checkbox = event.target.closest(".file-select");
+  if (!checkbox) {
+    return;
+  }
+  const fileId = Number(checkbox.dataset.fileId);
+  if (checkbox.checked) {
+    selectedFileIds.add(fileId);
+  } else {
+    selectedFileIds.delete(fileId);
+  }
+  updateSelectionUI();
+});
+selectAllFiles.addEventListener("change", () => {
+  for (const checkbox of fileList.querySelectorAll(".file-select")) {
+    const fileId = Number(checkbox.dataset.fileId);
+    if (selectAllFiles.checked) {
+      selectedFileIds.add(fileId);
+    } else {
+      selectedFileIds.delete(fileId);
+    }
+  }
+  updateSelectionUI();
+});
+deleteSelectedButton.addEventListener("click", deleteSelectedFiles);
 document.querySelector("#upload-main").addEventListener("click", openUploadDialog);
 document.querySelector("#sidebar-upload").addEventListener("click", openUploadDialog);
 document.querySelector("#empty-upload").addEventListener("click", openUploadDialog);

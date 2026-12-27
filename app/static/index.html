@@ -53,7 +53,7 @@
           </span>
           <span class="device-copy">
             <strong>On this device</strong>
-            <span>Your files stay local</span>
+            <span>Library stored locally</span>
           </span>
         </div>
       </aside>
@@ -108,7 +108,7 @@
               <button class="button button-primary lookup-button" type="submit" id="lookup-submit">Find file</button>
             </form>
             <p class="memory-feedback" id="memory-feedback" aria-live="polite">
-              Search local text, names, notes, and saved image descriptions. When Gemini is configured, image uploads are sent to Gemini for descriptions; lookups also send metadata and relevant text excerpts.
+              Gemini creates a search description during upload. Local text search stays on this device.
             </p>
           </section>
 
@@ -160,10 +160,20 @@
               <button type="button" id="retry-button">Try again</button>
             </div>
 
+            <div class="selection-bar" id="selection-bar" hidden>
+              <span id="selection-count" aria-live="polite"></span>
+              <button class="button button-danger" id="delete-selected" type="button">
+                Delete selected
+              </button>
+            </div>
+
             <div class="file-list-wrap" id="file-list-wrap">
               <table class="file-table">
                 <thead>
                   <tr>
+                    <th scope="col" class="selection-column">
+                      <input id="select-all-files" type="checkbox" aria-label="Select all visible files">
+                    </th>
                     <th scope="col">Name</th>
                     <th scope="col">Date added</th>
                     <th scope="col">Size</th>
@@ -198,7 +208,7 @@
                 <path d="m5.7 8 1.5 1.5 3.2-3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
             </span>
-            <span>Your files are stored on this device. Image uploads may be sent to Gemini for descriptions.</span>
+            <span>Original files and the local text index stay on this device. Gemini may receive extracted document text or image data during upload to create search descriptions.</span>
           </footer>
         </main>
       </div>
@@ -217,7 +227,7 @@
             </svg>
           </button>
         </header>
-        <p class="dialog-description">Files are copied into SimpFile. Your originals stay where they are.</p>
+        <p class="dialog-description">Files are copied into SimpFile. With Gemini configured, extracted text from supported documents or image data is sent during upload to create a search description.</p>
         <label class="note-label" for="upload-note">A note for later <span>Optional</span></label>
         <textarea id="upload-note" rows="2" maxlength="500" placeholder="For example, “receipt for the office chair”"></textarea>
         <input id="file-picker" class="sr-only-file" type="file" multiple>

@@ -418,6 +418,16 @@ svg {
   background: var(--surface-soft);
 }
 
+.button-danger {
+  border-color: var(--red-line);
+  background: var(--surface);
+  color: var(--red);
+}
+
+.button-danger:hover:not(:disabled) {
+  background: var(--red-soft);
+}
+
 .memory-card {
   display: grid;
   grid-template-columns: minmax(190px, 0.65fr) minmax(0, 1.35fr);
@@ -568,6 +578,32 @@ svg {
   gap: 8px;
 }
 
+.selection-bar {
+  display: flex;
+  min-height: 48px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+  padding: 6px 12px;
+  border: 1px solid var(--red-line);
+  border-radius: var(--radius-control);
+  background: var(--red-soft);
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+
+.selection-column {
+  width: 44px;
+  text-align: center;
+}
+
+.file-select {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
 .date-filter {
   display: flex;
   align-items: flex-end;
@@ -687,19 +723,19 @@ svg {
   font-weight: 550;
 }
 
-.file-table th:first-child,
-.file-table td:first-child {
-  width: 58%;
-  padding-left: 14px;
-}
-
 .file-table th:nth-child(2),
 .file-table td:nth-child(2) {
-  width: 22%;
+  width: 53%;
+  padding-left: 14px;
 }
 
 .file-table th:nth-child(3),
 .file-table td:nth-child(3) {
+  width: 22%;
+}
+
+.file-table th:nth-child(4),
+.file-table td:nth-child(4) {
   width: 13%;
 }
 
@@ -716,6 +752,10 @@ svg {
 
 .file-table tbody tr:hover {
   background: var(--surface-soft);
+}
+
+.file-table tbody tr.is-selected {
+  background: var(--accent-soft);
 }
 
 .file-table td {
@@ -1199,18 +1239,18 @@ svg {
     display: none;
   }
 
-  .file-table th:first-child,
-  .file-table td:first-child {
-    width: 57%;
-  }
-
   .file-table th:nth-child(2),
   .file-table td:nth-child(2) {
-    width: 25%;
+    width: 53%;
   }
 
   .file-table th:nth-child(3),
   .file-table td:nth-child(3) {
+    width: 25%;
+  }
+
+  .file-table th:nth-child(4),
+  .file-table td:nth-child(4) {
     width: 18%;
   }
 
@@ -1289,20 +1329,25 @@ svg {
     flex: 1;
   }
 
-  .file-table th:first-child,
-  .file-table td:first-child {
-    width: 64%;
-    padding-left: 7px;
-  }
-
   .file-table th:nth-child(2),
   .file-table td:nth-child(2) {
-    width: 36%;
-    padding-inline: 6px;
+    width: 58%;
+    padding-left: 7px;
   }
 
   .file-table th:nth-child(3),
   .file-table td:nth-child(3) {
+    width: 36%;
+    padding-inline: 6px;
+  }
+
+  .file-table th:nth-child(4),
+  .file-table td:nth-child(4) {
+    display: none;
+  }
+
+  .file-table th:last-child,
+  .file-table td:last-child {
     display: none;
   }
 

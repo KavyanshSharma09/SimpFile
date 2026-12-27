@@ -16,15 +16,8 @@ _STOP_WORDS = {
     "on", "or", "the", "to", "was", "were", "with", "last", "week",
     "find", "search", "show", "get", "look", "looking", "locate", "where",
     "i", "me", "my", "mine", "you", "your", "please", "want", "need", "help",
+    "s",
 }
-_RESUME_TERMS = ("resume", "résumé", "cv", "curriculum", "vitae")
-_RESUME_TERM_SET = set(_RESUME_TERMS)
-_RESUME_SECTION_SEARCH_TERMS = (
-    "career", "certifications", "education", "employment", "experience",
-    "history", "objective", "professional", "projects", "skills", "summary",
-    "technical", "work",
-)
-
 
 def _connect() -> sqlite3.Connection:
     Path(RAG_INDEX_PATH).parent.mkdir(parents=True, exist_ok=True)
@@ -85,11 +78,7 @@ def query_terms(query: str) -> list[str]:
     for term in terms:
         if term in _STOP_WORDS:
             continue
-        if term in _RESUME_TERM_SET:
-            expanded_terms.extend(_RESUME_TERMS)
-            expanded_terms.extend(_RESUME_SECTION_SEARCH_TERMS)
-        else:
-            expanded_terms.append(term)
+        expanded_terms.append(term)
     return list(dict.fromkeys(expanded_terms))
 
 
@@ -131,6 +120,48 @@ def index_document(file_id: int, text: str) -> int:
     return len(chunks)
 
 
+def append_document(file_id: int, text: str) -> int:
+    chunks = chunk_text(text)
+    if not chunks:
+        return 0
+
+    ensure_index()
+    with _INDEX_LOCK:
+        connection = _connect()
+        try:
+            with connection:
+                file_id_text = str(file_id)
+                existing = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT content FROM file_chunks WHERE file_id = ?",
+                        (file_id_text,),
+                    )
+                }
+                new_chunks = [chunk for chunk in chunks if chunk not in existing]
+                if not new_chunks:
+                    return 0
+
+                next_chunk_index = connection.execute(
+                    """
+                    SELECT COALESCE(MAX(CAST(chunk_index AS INTEGER)), -1) + 1
+                    FROM file_chunks
+                    WHERE file_id = ?
+                    """,
+                    (file_id_text,),
+                ).fetchone()[0]
+                connection.executemany(
+                    "INSERT INTO file_chunks (file_id, chunk_index, content) VALUES (?, ?, ?)",
+                    [
+                        (file_id_text, next_chunk_index + offset, chunk)
+                        for offset, chunk in enumerate(new_chunks)
+                    ],
+                )
+        finally:
+            connection.close()
+    return len(new_chunks)
+
+
 def remove_document(file_id: int) -> None:
     ensure_index()
     with _INDEX_LOCK:
@@ -157,11 +188,15 @@ def search_file_ids(query: str, limit: int = 50) -> list[int]:
             _create_index(connection)
             rows = connection.execute(
                 """
+                WITH matching AS MATERIALIZED (
+                    SELECT file_id, bm25(file_chunks) AS relevance
+                    FROM file_chunks
+                    WHERE file_chunks MATCH ?
+                )
                 SELECT file_id
-                FROM file_chunks
-                WHERE file_chunks MATCH ?
+                FROM matching
                 GROUP BY file_id
-                ORDER BY COUNT(*) DESC, CAST(file_id AS INTEGER)
+                ORDER BY MIN(relevance), CAST(file_id AS INTEGER)
                 LIMIT ?
                 """,
                 (match_query, limit),
@@ -185,13 +220,16 @@ def search_file_snippets(query: str) -> list[tuple[int, str]]:
             rows = connection.execute(
                 """
                 WITH matching AS MATERIALIZED (
-                    SELECT file_id, content, bm25(file_chunks) AS score
+                    SELECT
+                        file_id,
+                        snippet(file_chunks, 2, '', '', '…', 80) AS excerpt,
+                        bm25(file_chunks) AS score
                     FROM file_chunks
                     WHERE file_chunks MATCH ?
                 ), ranked_snippets AS (
                     SELECT
                         file_id,
-                        content,
+                        excerpt,
                         score,
                         ROW_NUMBER() OVER (
                             PARTITION BY file_id ORDER BY score
@@ -200,7 +238,7 @@ def search_file_snippets(query: str) -> list[tuple[int, str]]:
                 ), snippet_rows AS (
                     SELECT
                         file_id,
-                        content,
+                        excerpt,
                         ROW_NUMBER() OVER (
                             ORDER BY score, CAST(file_id AS INTEGER)
                         ) AS position
@@ -209,7 +247,7 @@ def search_file_snippets(query: str) -> list[tuple[int, str]]:
                     ORDER BY score, CAST(file_id AS INTEGER)
                     LIMIT ?
                 )
-                SELECT file_id, content
+                SELECT file_id, excerpt
                 FROM snippet_rows
                 ORDER BY position
                 """,
@@ -219,22 +257,8 @@ def search_file_snippets(query: str) -> list[tuple[int, str]]:
             connection.close()
 
     snippets: list[tuple[int, str]] = []
-    for file_id, content in rows:
+    for file_id, excerpt in rows:
         file_id = int(file_id)
-        content = str(content)
-        excerpt = content
-        if len(content) > _MAX_EXCERPT_CHARS:
-            folded_content = content.casefold()
-            positions = [
-                position
-                for term in terms
-                if (position := folded_content.find(term)) >= 0
-            ]
-            start = max(0, (min(positions) if positions else 0) - 200)
-            start = min(start, len(content) - _MAX_EXCERPT_CHARS)
-            end = start + _MAX_EXCERPT_CHARS
-            excerpt = f"{'…' if start else ''}{content[start:end]}{'…' if end < len(content) else ''}"
-
-        snippets.append((file_id, excerpt))
+        snippets.append((file_id, str(excerpt)[:_MAX_EXCERPT_CHARS]))
 
     return snippets

@@ -8,15 +8,18 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.ai_lookup import (
+    GeminiNotConfiguredError,
     LookupServiceError,
+    UnsupportedDescriptionError,
     ai_lookup,
     build_candidate_ids,
-    describe_image,
+    describe_file,
     fallback_lookup,
-    restrict_resume_results,
     restrict_visual_results,
 )
 from app.schemas import (
+    DeleteFilesRequest,
+    DeleteFilesResponse,
     FileRecord,
     LookupRequest,
     LookupResponse,
@@ -26,11 +29,13 @@ from app.schemas import (
 from app.services.search import find_local_candidates, find_local_evidence
 from app.store import (
     ensure_storage,
+    delete_files as delete_stored_files,
     get_file,
     get_upload_path,
     list_files,
     save_and_index_upload,
-    save_image_description,
+    save_ai_description,
+    set_ai_description_status,
 )
 
 
@@ -57,12 +62,14 @@ async def upload_file(
 ) -> FileRecord:
     record = save_and_index_upload(file, note)
     try:
-        description = await describe_image(get_upload_path(record), record.ext)
-    except LookupServiceError:
-        return record
-    if description:
-        return save_image_description(record.id, description)
-    return record
+        description = await describe_file(get_upload_path(record))
+    except GeminiNotConfiguredError as exc:
+        return set_ai_description_status(record.id, "unavailable", str(exc))
+    except UnsupportedDescriptionError as exc:
+        return set_ai_description_status(record.id, "unsupported", str(exc))
+    except LookupServiceError as exc:
+        return set_ai_description_status(record.id, "failed", str(exc))
+    return save_ai_description(record.id, description)
 
 
 @app.get("/files", response_model=list[FileRecord])
@@ -85,6 +92,17 @@ def get_file_details(file_id: int) -> FileRecord:
     if record is None:
         raise HTTPException(status_code=404, detail="File not found")
     return record
+
+
+@app.delete("/files", response_model=DeleteFilesResponse)
+def delete_files(request: DeleteFilesRequest) -> DeleteFilesResponse:
+    try:
+        deleted_ids = delete_stored_files(request.file_ids)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return DeleteFilesResponse(deleted_ids=deleted_ids)
 
 
 @app.get("/files/{file_id}/download")
@@ -124,9 +142,9 @@ async def lookup_files(request: LookupRequest) -> LookupResponse:
         content_evidence,
     )
     warning = None
-    if candidate_ids:
+    if raw_records:
         try:
-            result = await ai_lookup(request.query, raw_records, candidate_ids, content_evidence)
+            result = await ai_lookup(request.query, raw_records, candidate_ids)
         except LookupServiceError as exc:
             result = fallback_lookup(
                 request.query,
@@ -139,13 +157,6 @@ async def lookup_files(request: LookupRequest) -> LookupResponse:
         result = LookupResult()
 
     result = restrict_visual_results(request.query, raw_records, result, candidate_ids)
-    result = restrict_resume_results(
-        request.query,
-        raw_records,
-        result,
-        candidate_ids,
-        content_evidence,
-    )
     records_by_id = {record.id: record for record in records}
     hydrated_matches = [
         LookupResponseMatch(file=records_by_id[match.id], reason=match.reason)

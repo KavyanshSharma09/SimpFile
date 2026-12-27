@@ -3,6 +3,11 @@ from datetime import date
 from typing import Literal, Optional
 
 
+AiDescriptionStatus = Literal[
+    "pending", "ready", "unavailable", "unsupported", "failed", "not_requested"
+]
+
+
 class FileRecord(BaseModel):
     id: int
     filename: str
@@ -19,6 +24,17 @@ class FileRecord(BaseModel):
     indexed_chunks: int = 0
     index_message: Optional[str] = None
     image_description: Optional[str] = None
+    ai_description: Optional[str] = None
+    ai_description_status: AiDescriptionStatus = "not_requested"
+    ai_description_message: Optional[str] = None
+
+
+class DeleteFilesRequest(BaseModel):
+    file_ids: list[int] = Field(min_length=1)
+
+
+class DeleteFilesResponse(BaseModel):
+    deleted_ids: list[int]
 
 
 class LookupRequest(BaseModel):
