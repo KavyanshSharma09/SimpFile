@@ -678,9 +678,24 @@ def test_root_and_static_routes_serve_the_desktop_ui(client):
     assert "payload.date_from" in script.text
     assert "Gemini creates a search description during upload" in page.text
     assert "Gemini may receive extracted document text or image data" in page.text
+    assert 'id="upload-progress-region" hidden' in page.text
+    assert 'id="upload-progress" max="100" value="0"' in page.text
+    assert 'aria-busy="false"' in page.text
     assert 'id="reset-lookup"' in page.text
     assert 'data-view="find"' not in page.text
     assert 'class="date-filter-heading"' in page.text
+    assert 'memoryCard.classList.add("is-searching")' in script.text
+    assert 'memoryCard.classList.remove("is-searching")' in script.text
+    assert ".memory-card.is-searching::after" in styles.text
+    assert "memory-ring-spark 2.4s linear infinite" in styles.text
+    assert "--memory-ring-angle: 360deg" in styles.text
+    assert "@media (prefers-reduced-motion: reduce)" in styles.text
+    assert "request.upload.addEventListener(\"progress\"" in script.text
+    assert "XMLHttpRequest" in script.text
+    assert "const totalBytes = filesToUpload.reduce" in script.text
+    assert "completedBytes + ratio * file.size" in script.text
+    assert ".upload-progress-region[hidden]" in styles.text
+    assert ".upload-progress::-webkit-progress-value" in styles.text
 
 
 def test_gemini_lookup_uses_a_low_cost_model_and_bounded_context(monkeypatch):

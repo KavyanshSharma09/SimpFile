@@ -14,6 +14,7 @@ const breadcrumbCurrent = document.querySelector("#breadcrumb-current");
 const appAlert = document.querySelector("#app-alert");
 const alertMessage = document.querySelector("#alert-message");
 const memoryQuery = document.querySelector("#memory-query");
+const memoryCard = document.querySelector(".memory-card");
 const memoryFeedback = document.querySelector("#memory-feedback");
 const lookupSubmit = document.querySelector("#lookup-submit");
 const resetLookupButton = document.querySelector("#reset-lookup");
@@ -23,6 +24,10 @@ const filePicker = document.querySelector("#file-picker");
 const dropArea = document.querySelector("#drop-area");
 const selectedFiles = document.querySelector("#selected-files");
 const uploadFeedback = document.querySelector("#upload-feedback");
+const uploadProgressRegion = document.querySelector("#upload-progress-region");
+const uploadProgress = document.querySelector("#upload-progress");
+const uploadProgressLabel = document.querySelector("#upload-progress-label");
+const uploadProgressValue = document.querySelector("#upload-progress-value");
 const submitUpload = document.querySelector("#submit-upload");
 const dateFrom = document.querySelector("#date-from");
 const dateTo = document.querySelector("#date-to");
@@ -50,6 +55,38 @@ async function requestJson(path, options) {
     throw new Error(detail);
   }
   return response.json();
+}
+
+function uploadFileWithProgress(formData, onProgress) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("POST", "/upload");
+    request.upload.addEventListener("progress", (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress(event.loaded / event.total);
+      }
+    });
+    request.addEventListener("load", () => {
+      let payload;
+      try {
+        payload = JSON.parse(request.responseText);
+      } catch (error) {
+        if (request.status >= 200 && request.status < 300) {
+          reject(error);
+          return;
+        }
+        payload = {};
+      }
+      if (request.status < 200 || request.status >= 300) {
+        reject(new Error(payload?.detail || `Request failed (${request.status})`));
+        return;
+      }
+      resolve(payload);
+    });
+    request.addEventListener("error", () => reject(new Error("Network error while uploading file.")));
+    request.addEventListener("abort", () => reject(new Error("Upload was canceled.")));
+    request.send(formData);
+  });
 }
 
 function showAlert(message) {
@@ -352,6 +389,10 @@ async function loadFiles() {
 function openUploadDialog() {
   uploadFeedback.textContent = "";
   uploadFeedback.classList.remove("is-success");
+  uploadProgressRegion.hidden = true;
+  uploadProgress.value = 0;
+  uploadProgressValue.textContent = "0%";
+  uploadProgressLabel.textContent = "Upload progress";
   if (!uploadDialog.open) {
     uploadDialog.showModal();
   }
@@ -376,6 +417,9 @@ async function uploadSelectedFiles() {
 
   submitUpload.disabled = true;
   submitUpload.textContent = "Adding files…";
+  uploadProgressRegion.hidden = false;
+  uploadProgress.value = 0;
+  uploadProgressValue.textContent = "0%";
   uploadFeedback.textContent = "Uploading files to this device…";
   uploadFeedback.classList.remove("is-success");
   let uploadedCount = 0;
@@ -383,15 +427,26 @@ async function uploadSelectedFiles() {
   const failedFiles = [];
   const descriptionNotices = [];
   const note = document.querySelector("#upload-note").value.trim();
-
-  for (const file of selectedUploadFiles) {
+  const filesToUpload = [...selectedUploadFiles];
+  const totalFiles = filesToUpload.length;
+  const totalBytes = filesToUpload.reduce((sum, file) => sum + file.size, 0);
+  let completedBytes = 0;
+  for (const [index, file] of filesToUpload.entries()) {
     const formData = new FormData();
     formData.append("file", file);
     if (note) {
       formData.append("note", note);
     }
     try {
-      const record = await requestJson("/upload", { method: "POST", body: formData });
+      uploadProgressLabel.textContent = `Uploading ${index + 1} of ${totalFiles}: ${file.name}`;
+      const record = await uploadFileWithProgress(formData, (ratio) => {
+        const progress = totalBytes > 0
+          ? (completedBytes + ratio * file.size) / totalBytes
+          : (index + ratio) / totalFiles;
+        const percent = Math.min(99, Math.floor(progress * 100));
+        uploadProgress.value = percent;
+        uploadProgressValue.textContent = `${percent}%`;
+      });
       uploadedCount += 1;
       if (record.ai_description_status !== "ready") {
         descriptionNotices.push(
@@ -402,8 +457,16 @@ async function uploadSelectedFiles() {
       failures.push(`${file.name}: ${error.message}`);
       failedFiles.push(file);
     }
+    completedBytes += file.size;
+    const progress = totalBytes > 0
+      ? completedBytes / totalBytes
+      : (index + 1) / totalFiles;
+    const percent = Math.floor(progress * 100);
+    uploadProgress.value = percent;
+    uploadProgressValue.textContent = `${percent}%`;
   }
 
+  uploadProgressLabel.textContent = `Finished ${totalFiles} ${totalFiles === 1 ? "file" : "files"}`;
   submitUpload.textContent = "Add files";
   setSelectedFiles(failedFiles);
   await loadFiles();
@@ -435,6 +498,8 @@ document.querySelector("#lookup-form").addEventListener("submit", async (event) 
     return;
   }
 
+  memoryCard.classList.add("is-searching");
+  memoryCard.setAttribute("aria-busy", "true");
   lookupSubmit.disabled = true;
   lookupSubmit.textContent = "Searching…";
   setMemoryFeedback("Searching local text and file details…");
@@ -480,6 +545,8 @@ document.querySelector("#lookup-form").addEventListener("submit", async (event) 
   } finally {
     lookupSubmit.disabled = false;
     lookupSubmit.textContent = "Find file";
+    memoryCard.classList.remove("is-searching");
+    memoryCard.setAttribute("aria-busy", "false");
   }
 });
 

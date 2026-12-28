@@ -89,7 +89,7 @@
             </button>
           </section>
 
-          <section class="memory-card" aria-labelledby="memory-title">
+          <section class="memory-card" aria-labelledby="memory-title" aria-busy="false">
             <div class="memory-heading">
               <span class="memory-icon" aria-hidden="true">
                 <svg viewBox="0 0 22 22" fill="none">
@@ -240,6 +240,13 @@
           <strong>Drop files here</strong>
           <span>or <button class="text-button" type="button" id="choose-files">browse your device</button></span>
           <span class="selected-files" id="selected-files" aria-live="polite">No files selected</span>
+        </div>
+        <div class="upload-progress-region" id="upload-progress-region" hidden>
+          <label class="upload-progress-heading" for="upload-progress">
+            <span id="upload-progress-label">Upload progress</span>
+            <span id="upload-progress-value">0%</span>
+          </label>
+          <progress class="upload-progress" id="upload-progress" max="100" value="0" aria-label="Upload progress"></progress>
         </div>
         <p class="dialog-feedback" id="upload-feedback" role="status" aria-live="polite"></p>
         <footer class="dialog-actions">
